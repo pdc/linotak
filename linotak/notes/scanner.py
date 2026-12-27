@@ -340,6 +340,57 @@ class HEntry(StuffBase):
 # They can emit stuff from end-tag handlers, which is aggregated by the caller.
 
 
+srcset_url_re = re.compile(r"[^,\s]\S*", re.ASCII)
+srcset_density_re = re.compile(r"(?:[0-9]*\.)?[0-9]+(?:[eE][+-]?[0-9]+)?x")
+
+
+def srcset_candidates(srcset):
+    """Yield URL and descriptor pairs from an img srcset attribute."""
+    pos = 0
+    while match := srcset_url_re.search(srcset, pos):
+        # Commas inside a URL (including a data URL) are part of the URL.
+        url = match.group()
+        pos = match.end()
+        if url.endswith(","):
+            url = url.rstrip(",")
+            descriptor = ""
+        else:
+            end = srcset.find(",", pos)
+            if end < 0:
+                end = len(srcset)
+            descriptor = srcset[pos:end].strip()
+            pos = end + 1
+        yield url, descriptor
+
+
+def best_image_src(base_url, src, srcset):
+    """Pick one high-resolution source for a thumbnail, without a viewport."""
+    widest = densest = None
+    best_width = best_density = 0
+    for url, descriptor in srcset_candidates(srcset or ""):
+        try:
+            url = urljoin(base_url, url)
+        except ValueError:
+            continue
+        if re.fullmatch(r"[0-9]+w", descriptor):
+            width = float(descriptor[:-1])
+            if best_width < width < float("inf"):
+                best_width, widest = width, url
+        elif not descriptor or srcset_density_re.fullmatch(descriptor):
+            density = float(descriptor[:-1]) if descriptor else 1
+            if best_density < density < float("inf"):
+                best_density, densest = density, url
+
+    # Width descriptors replace src. For density descriptors src is an
+    # implicit 1x candidate unless the list supplies its own.
+    if widest:
+        return widest
+    if densest and (not src or best_density >= 1):
+        return densest
+    if src is not None:
+        return urljoin(base_url, src)
+
+
 class LinkRecognizer:
     """Spots links and anchors in page."""
 
@@ -406,10 +457,10 @@ class LinkRecognizer:
             ]
 
     def handle_start_img(self, tag):
-        src = tag.get("src")
+        src = best_image_src(self.base_url, tag.get("src"), tag.get("srcset"))
         if src is not None:
             tag.is_img = Img(
-                urljoin(self.base_url, src),
+                src,
                 tag.get("type"),
                 tag.get("title"),
                 classes=tag.classes,

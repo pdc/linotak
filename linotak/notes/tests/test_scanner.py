@@ -162,6 +162,60 @@ class TestLinksMixin(ScanMixin, TestCase):
 
         self.assertEqual(stuff, [Img("https://example.com/img", width=120, height=60)])
 
+    def test_srcset_prefers_highest_density_and_keeps_image_attributes(self):
+        stuff = self.scan("""
+            <base href="https://images.example.com/photos/">
+            <img src="small.jpg" srcset="large.jpg 2x, medium.jpg 1.5x, small.jpg 1x"
+                class="u-photo" title="Sunrise" width="320" height="240">
+        """)
+
+        self.assertEqual(
+            stuff,
+            [
+                Img(
+                    "https://images.example.com/photos/large.jpg",
+                    title="Sunrise",
+                    classes=["u-photo"],
+                    width=320,
+                    height=240,
+                )
+            ],
+        )
+
+    def test_srcset_uses_widest_candidate_even_without_src(self):
+        stuff = self.scan("""
+            <img srcset="/large.jpg 1200w,/small.jpg 480w,
+                         /medium.jpg 800w" sizes="100vw">
+        """)
+
+        self.assertEqual(stuff, [Img("https://example.com/large.jpg")])
+
+    def test_srcset_preserves_commas_in_urls(self):
+        stuff = self.scan("""
+            <img src="small.jpg" srcset="data:image/gif;base64,AAAA 1x,
+                /resize/640,480/photo.jpg 2x">
+        """)
+
+        self.assertEqual(stuff, [Img("https://example.com/resize/640,480/photo.jpg")])
+
+    def test_srcset_treats_omitted_density_as_one(self):
+        stuff = self.scan('<img srcset="normal.jpg, small.jpg 0.5x">')
+
+        self.assertEqual(stuff, [Img("https://example.com/normal.jpg")])
+
+    def test_srcset_ignores_broken_candidates(self):
+        stuff = self.scan("""
+            <img src="small.jpg" srcset="https://[bad 3x, bad.jpg 1e999x, good.jpg 1.5x">
+        """)
+
+        self.assertEqual(stuff, [Img("https://example.com/good.jpg")])
+
+    def test_srcset_falls_back_to_src(self):
+        for srcset in ("", "bad.jpg 0w, bad.jpg -2x", "bad.jpg 2x 3x", "small.jpg .5x"):
+            with self.subTest(srcset=srcset):
+                stuff = self.scan(f'<img src="default.jpg" srcset="{srcset}">')
+                self.assertEqual(stuff, [Img("https://example.com/default.jpg")])
+
     def test_img_instagram_stylee(self):
         # Instagram’s page includes images with data URLs and invalid width and height sttributes.
         stuff = self.scan("""
