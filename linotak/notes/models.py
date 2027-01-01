@@ -1,6 +1,7 @@
 import re
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import F, Q
 from django.urls import reverse
@@ -350,12 +351,15 @@ def icon_representations(image, sizes):
 class TagManager(models.Manager):
     """Manager for Tag instances."""
 
-    def get_tag(self, proto_name: str) -> "Tag":
+    def get_tag(self, proto_name: str, *, for_update=False) -> "Tag":
         name = canonicalize_tag_name(proto_name)
-        result, _ = self.get_or_create(
+        tags = (
+            self.select_for_update() if for_update else self.select_related("alias_of")
+        )
+        result, _ = tags.get_or_create(
             name=name, defaults={"label": wordify(proto_name)}
         )
-        return result
+        return result.alias_of or result
 
 
 class Tag(models.Model):
@@ -382,6 +386,15 @@ class Tag(models.Model):
         unique=True,
         help_text="Conventional capitalization of this tag, as words separated by spaces.",
     )
+    alias_of = models.ForeignKey(
+        "self",
+        on_delete=models.PROTECT,
+        related_name="aliases",
+        null=True,
+        blank=True,
+        verbose_name=_("alias of"),
+        help_text=_("Use this tag name as another spelling of the selected tag."),
+    )
 
     created = models.DateTimeField(_("created"), default=timezone.now)
     modified = models.DateTimeField(_("modified"), auto_now=True)
@@ -392,12 +405,56 @@ class Tag(models.Model):
         ordering = ["label"]
         verbose_name = _("tag")
         verbose_name_plural = _("tags")
+        permissions = [("merge_tag", "Can merge tags across all series")]
 
     def __str__(self):
         return self.label
 
     def as_camel_case(self):
         return camel_from_words(self.label)
+
+    def clean(self):
+        super().clean()
+        if not self.pk or not self.alias_of_id:
+            return
+        if self.pk == self.alias_of_id or self.pk == self.alias_of.alias_of_id:
+            raise ValidationError({"alias_of": _("A tag cannot be its own alias.")})
+
+    def save(self, *args, **kwargs):
+        fields = kwargs.get("update_fields")
+        if not self.alias_of_id or (
+            fields is not None and not {"alias_of", "alias_of_id"}.intersection(fields)
+        ):
+            return super().save(*args, **kwargs)
+
+        with transaction.atomic():
+            # Resolve from the database: the selected tag may itself have been
+            # merged since the editor loaded the form.
+            locked = Tag.objects.select_for_update()
+            tags = (
+                locked.filter(pk__in=[self.pk, self.alias_of_id])
+                .order_by("pk")
+                .in_bulk()
+            )
+            self.alias_of = tags[self.alias_of_id]
+            self.clean()
+            if self.alias_of.alias_of_id:
+                self.alias_of = locked.get(pk=self.alias_of.alias_of_id)
+
+            creating = self._state.adding
+            super().save(*args, **kwargs)
+            if creating:
+                return
+
+            self.aliases.update(alias_of=self.alias_of)
+            # A note may already have both tags. Remove just the duplicate
+            # links before moving the remaining links to the preferred tag.
+            links = Note.tags.through.objects
+            old = links.filter(tag=self)
+            old.filter(
+                note_id__in=links.filter(tag=self.alias_of).values("note_id")
+            ).delete()
+            old.update(tag=self.alias_of)
 
 
 class Note(models.Model):
@@ -422,6 +479,7 @@ class Note(models.Model):
         verbose_name=_("tags"),
         related_name="occurences",
         related_query_name="occurrence",
+        limit_choices_to={"alias_of__isnull": True},
         blank=True,
     )
     subjects = models.ManyToManyField(
@@ -578,6 +636,7 @@ class Note(models.Model):
         re.VERBOSE,
     )
 
+    @transaction.atomic
     def extract_subject(self):
         """Parse the text of the note for URLs of subject(s) of the note."""
         m = Note.subject_re.search(self.text)
@@ -590,11 +649,14 @@ class Note(models.Model):
         prev_locator = None
         prev_locator_sensitive = False
         next_uri_is_via = False
+        things = None
         if m:
             things, self.text = m.group(1).split(), self.text[: m.start(0)].rstrip()
             for thing in things:
                 if thing.startswith("#"):
-                    tag = Tag.objects.get_tag(thing[1:])
+                    # Keep a concurrent merge from moving this tag before we
+                    # have attached the note to it.
+                    tag = Tag.objects.get_tag(thing[1:], for_update=True)
                     if tag not in self.tags.all():
                         self.tags.add(tag)
                     excess_tags.discard(tag.name)
@@ -634,9 +696,9 @@ class Note(models.Model):
                 NoteSubject.objects.filter(
                     note=self, locator__url__in=excess_urls
                 ).delete()
-            if excess_tags:
-                self.tags.filter(name__in=excess_tags).delete()
-            return things
+        if excess_tags:
+            self.tags.remove(*self.tags.filter(name__in=excess_tags))
+        return things
 
 
 def effective_char_count(text, tags, subjects, url_length=None):

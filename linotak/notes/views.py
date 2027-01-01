@@ -86,7 +86,20 @@ class TaggedMixin:
     @cached_property
     def tag_filter(self):
         """TagFilter instance implied by URL, or None."""
-        return TagFilter.parse(self.kwargs.get("tags"))
+        tag_filter = TagFilter.parse(self.kwargs.get("tags"))
+        if not tag_filter:
+            return None
+        # Keep existing links and feed subscriptions working after a merge.
+        aliases = dict(
+            Tag.objects.filter(
+                name__in=tag_filter.included | tag_filter.excluded,
+                alias_of__isnull=False,
+            ).values_list("name", "alias_of__name")
+        )
+        return TagFilter(
+            [aliases.get(name, name) for name in tag_filter.included],
+            [aliases.get(name, name) for name in tag_filter.excluded],
+        )
 
     def get_queryset(self, **kwargs):
         """Filter by tags if specified."""

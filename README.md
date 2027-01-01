@@ -43,6 +43,19 @@ Now Martial should be able to visit `https://epigrams.notes.example/new` to log 
 We need TLS certificates so that HTTPS works: either certificates for each series, or a wildcard certificate, which is more complicated.
 For small-scale deployments, it is easier to use [Let’s Encrypt] with an explicit list of the subdomains.
 
+### Tag aliases
+
+Tags are shared by all series. After running `./manage.py migrate`, grant
+trusted staff the **Can merge tags across all series** permission in addition
+to the usual tag permissions. Under **Notes → Tags** in the Django admin,
+open the spelling you want to retire (or add a new spelling). Set **Alias of**
+to the preferred tag, confirm the site-wide change and save.
+
+For example, making *Starship Intrepid* an alias of *Star Trek Intrepid*
+means that typing `#StarshipIntrepid` adds `#StarTrekIntrepid` to a note.
+Existing notes and aliases move to the preferred tag, including in other
+series. Clearing **Alias of** later does not move those notes back.
+
 ## Development
 
 We need to start by creating fake domains to support the series middleware. On

@@ -1,5 +1,7 @@
+from django import forms
 from django.contrib import admin
 from django.utils.html import format_html
+from django.utils.translation import gettext_lazy as _
 
 from ..images.templatetags.image_representations import square_representation
 from .models import (
@@ -12,6 +14,7 @@ from .models import (
     Series,
     Tag,
 )
+from .tag_filter import canonicalize_tag_name
 
 
 class SeriesAdmin(admin.ModelAdmin):
@@ -19,8 +22,42 @@ class SeriesAdmin(admin.ModelAdmin):
     raw_id_fields = ["icon", "apple_touch_icon"]
 
 
+class TagMergeForm(forms.ModelForm):
+    confirm_merge = forms.BooleanField(
+        required=False,
+        label=_("Confirm alias change across all series"),
+        help_text=_(
+            "Making this tag an alias moves its notes and aliases to the selected "
+            "tag in all series. Removing the alias later will not move them back."
+        ),
+    )
+
+    def clean_name(self):
+        return canonicalize_tag_name(self.cleaned_data["name"])
+
+    def clean(self):
+        data = super().clean()
+        if "alias_of" in self.changed_data and not data.get("confirm_merge"):
+            self.add_error("confirm_merge", _("Please confirm the alias change."))
+        return data
+
+
 class TagAdmin(admin.ModelAdmin):
     search_fields = ["name", "label"]
+    autocomplete_fields = ["alias_of"]
+    list_display = ["label", "alias_of"]
+
+    def has_change_permission(self, request, obj=None):
+        if obj and obj.alias_of_id and not request.user.has_perm("notes.merge_tag"):
+            return False
+        return super().has_change_permission(request, obj)
+
+    def get_form(self, request, obj=None, **kwargs):
+        if request.user.has_perm("notes.merge_tag"):
+            kwargs["form"] = TagMergeForm
+        else:
+            kwargs["exclude"] = ["alias_of"]
+        return super().get_form(request, obj, **kwargs)
 
 
 class NoteSubjectInline(admin.TabularInline):
